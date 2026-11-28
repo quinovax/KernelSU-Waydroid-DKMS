@@ -25,6 +25,8 @@ MODLOADER_URL=${MODLOADER_URL:-https://github.com/shadichy/modloader/releases/do
 
 SRC_DIR=""
 UNINSTALL=0
+NO_LOAD=0
+NO_SYSTEMD=0
 KSU_VER="$KSU_VERSION_DEFAULT"
 
 red()  { printf '\033[31m%s\033[0m\n' "$*"; }
@@ -37,8 +39,10 @@ while [ $# -gt 0 ]; do
     --ksu)       KSU_REF="$2"; shift 2 ;;
     --src)       SRC_DIR="$2"; shift 2 ;;
     --version)   KSU_VER="$2"; shift 2 ;;
+    --no-load)    NO_LOAD=1; shift ;;
+    --no-systemd) NO_SYSTEMD=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
-    -h|--help)   sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help)   sed -n '2,24p' "$0"; exit 0 ;;
     *)           die "unknown argument: $1" ;;
   esac
 done
@@ -134,13 +138,21 @@ install -m 755 "$HERE/scripts/load-kernelsu-mod" /usr/local/bin/load-kernelsu-mo
 grn '/usr/local/bin/load-kernelsu-mod'
 
 echo '=== 8. install systemd unit ==='
-install -m 644 "$HERE/systemd/kernelsu-load.service" /etc/systemd/system/kernelsu-load.service
-systemctl daemon-reload
-systemctl enable kernelsu-load.service
-grn 'kernelsu-load.service enabled'
+if [ "$NO_SYSTEMD" = 1 ]; then
+  ylw 'skipped (--no-systemd)'
+else
+  install -m 644 "$HERE/systemd/kernelsu-load.service" /etc/systemd/system/kernelsu-load.service
+  systemctl daemon-reload
+  systemctl enable kernelsu-load.service
+  grn 'kernelsu-load.service enabled'
+fi
 
 echo '=== 9. load now ==='
-/usr/local/bin/load-kernelsu-mod || ylw 'load did not succeed; check dmesg'
+if [ "$NO_LOAD" = 1 ]; then
+  ylw 'skipped (--no-load)'
+else
+  /usr/local/bin/load-kernelsu-mod || ylw 'load did not succeed; check dmesg'
+fi
 
 echo
 grn '==================================================='
