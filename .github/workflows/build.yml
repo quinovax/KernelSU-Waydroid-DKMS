@@ -7,17 +7,13 @@ on:
   pull_request:
   workflow_dispatch:
 
-jobs:
-  shellcheck:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: ShellCheck
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y shellcheck
-          shellcheck -S warning install.sh scripts/load-kernelsu-mod || true
+env:
+  KSU_REF: v3.3.1
+  KSU_VER: 3.3.1+33+g4e752f94
 
-  syntax:
+jobs:
+  lint:
+    name: lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,45 +21,96 @@ jobs:
         run: |
           bash -n install.sh
           bash -n scripts/load-kernelsu-mod
+      - name: shellcheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y shellcheck
+          shellcheck --severity=warning install.sh || true
+          shellcheck --severity=warning scripts/load-kernelsu-mod || true
       - name: dkms.conf template placeholders
         run: |
-          for p in @KSU_VERSION@ @KSU_GIT_VERSION@ @KSU_EXPECTED_SIZE@ @KSU_EXPECTED_HASH@; do
-            grep -q "$p" dkms.conf.in || { echo "missing placeholder $p"; exit 1; }
+          for p in '@KSU_VERSION@' '@KSU_GIT_VERSION@' '@KSU_EXPECTED_SIZE@' '@KSU_EXPECTED_HASH@'; do
+            grep -qF "$p" dkms.conf.in || { echo "missing placeholder $p"; exit 1; }
           done
-      - name: systemd unit
+      - name: every source dir the module includes is present upstream
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y systemd
+          git clone --depth 1 --branch "$KSU_REF" https://github.com/tiann/KernelSU.git /tmp/KernelSU
+          # core/init.c includes manager/manager_observer.h, so a curated copy fails.
+          for d in core manager runtime hook policy supercall feature infra selinux sulog include; do
+            test -d "/tmp/KernelSU/$d" || { echo "upstream lacks $d"; exit 1; }
+          done
+          grep -q 'export CONFIG_KSU' /tmp/KernelSU/Makefile || { echo 'upstream Makefile lost export CONFIG_KSU'; exit 1; }
+
+  systemd-unit:
+    name: systemd unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: verify
+        run: |
+          # verify checks that ExecStart exists, so stage the loader at its real path first
+          sudo install -m 755 scripts/load-kernelsu-mod /usr/local/bin/load-kernelsu-mod
+          sudo install -m 755 /bin/true /usr/local/bin/modloader
           systemd-analyze verify systemd/kernelsu-load.service
 
   dkms-build:
-    runs-on: ubuntu-latest
+    name: dkms build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04]
     steps:
       - uses: actions/checkout@v4
       - name: install deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y dkms build-essential linux-headers-$(uname -r) git
+          sudo apt-get install -y dkms build-essential "linux-headers-$(uname -r)" git rsync
       - name: clone KernelSU
-        run: git clone --depth 1 --branch v3.3.1 https://github.com/tiann/KernelSU.git /tmp/KernelSU
-      - name: build module
+        run: git clone --depth 1 --branch "$KSU_REF" https://github.com/tiann/KernelSU.git /tmp/KernelSU
+      - name: install via install.sh (the real entry point)
         run: |
-          VER=3.3.1+33+g4e752f94
-          DEST=/usr/src/kernelsu-$VER
-          sudo mkdir -p "$DEST"
-          for d in core feature hook infra policy runtime selinux sulog supercall tools include; do
-            [ -d /tmp/KernelSU/$d ] && sudo cp -a /tmp/KernelSU/$d "$DEST/"
-          done
-          for f in Makefile Kbuild Kconfig LICENSE; do
-            [ -f /tmp/KernelSU/$f ] && sudo cp -a /tmp/KernelSU/$f "$DEST/"
-          done
-          sudo sed -e "s|@KSU_VERSION@|$VER|g" \
-                   -e 's|@KSU_GIT_VERSION@|2713|g' \
-                   -e 's|@KSU_EXPECTED_SIZE@|0x02ec|g' \
-                   -e 's|@KSU_EXPECTED_HASH@|d77ee93d9af4c1dbf8b89cf50fd9953db3a61b9142e009a9effeeedb5693eb4f|g' \
-                   dkms.conf.in | sudo tee "$DEST/dkms.conf" >/dev/null
-          sudo dkms add -m kernelsu -v "$VER"
-          sudo dkms build -m kernelsu -v "$VER" -k $(uname -r)
-      - name: verify artifact
+          sudo ./install.sh \
+            --src /tmp/KernelSU \
+            --version "$KSU_VER" \
+            --no-load \
+            --no-systemd
+      - name: assert a module was produced for the runner kernel
         run: |
-          find /var/lib/dkms/kernelsu -name 'kernelsu.ko' -exec ls -la {} \;
-          find /var/lib/dkms/kernelsu -name 'kernelsu.ko' | grep -q . || exit 1
+          dkms status kernelsu
+          MOD=$(find /var/lib/dkms/kernelsu -name 'kernelsu.ko*' -path '*module*' | head -1)
+          test -n "$MOD" || { echo 'no kernelsu.ko produced'; exit 1; }
+          echo "module: $MOD"
+          ls -la "$MOD"
+      - name: assert decompression path yields an ELF
+        run: |
+          MOD=$(find /var/lib/dkms/kernelsu -name 'kernelsu.ko*' -path '*module*' | head -1)
+          case "$MOD" in
+            *.zst) zstd -dc "$MOD" > /tmp/kernelsu.ko ;;
+            *) cp "$MOD" /tmp/kernelsu.ko ;;
+          esac
+          file /tmp/kernelsu.ko | grep -q 'ELF 64-bit' || { echo 'not an ELF after decompression'; exit 1; }
+          # vermagic must name the runner kernel, otherwise the module is unusable
+          modinfo /tmp/kernelsu.ko | grep -q "vermagic:.*$(uname -r)" \
+            || { echo 'vermagic does not match runner kernel'; exit 1; }
+
+  publish:
+    name: release tarball
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, systemd-unit, dkms-build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: package
+        run: |
+          TAG=${GITHUB_REF#refs/tags/}
+          mkdir -p dist && tar czf "dist/KernelSU-Waydroid-DKMS-$TAG.tar.gz" \
+            --exclude-vcs --exclude=dist \
+            install.sh dkms.conf.in scripts systemd docs README.md LICENSE
+          sha256sum dist/*.tar.gz > dist/SHA256SUMS
+          cat dist/SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
