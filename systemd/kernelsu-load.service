@@ -1,0 +1,17 @@
+[Unit]
+Description=Load KernelSU module (LKM via modloader)
+Documentation=https://github.com/quinovax/KernelSU-Waydroid-DKMS
+After=systemd-modules-load.service
+# Waydroid 容器启动前必须就绪，否则容器内 su_compat 不可用
+Before=waydroid-container.service
+ConditionPathExists=/usr/local/bin/modloader
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/load-kernelsu-mod
+# 首次加载失败不阻塞开机，用户可手动重试
+SuccessExitStatus=0 1
+
+[Install]
+WantedBy=multi-user.target

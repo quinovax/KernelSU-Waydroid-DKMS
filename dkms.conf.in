@@ -1,0 +1,15 @@
+# dkms.conf.in — 由 install.sh 渲染为 dkms.conf
+# ${KSU_VERSION} 等占位符在安装时替换
+PACKAGE_NAME="kernelsu"
+PACKAGE_VERSION="@KSU_VERSION@"
+
+BUILT_MODULE_NAME[0]="kernelsu"
+DEST_MODULE_LOCATION[0]="/extra"
+AUTOINSTALL="yes"
+
+# 关键：Makefile 里有 export CONFIG_KSU := m，这是能编出 .ko 的前提。
+# KSU_GIT_VERSION / KSU_EXPECTED_SIZE / KSU_EXPECTED_HASH 三个值必须与
+# KernelSU Manager APK 的签名一致，否则 Manager 认为内核与 App 不匹配。
+MAKE[0]="env KVERSION=${kernelver} KBUILD_MODPOST_WARN=1 KSU_GIT_VERSION=@KSU_GIT_VERSION@ KSU_EXPECTED_SIZE=@KSU_EXPECTED_SIZE@ KSU_EXPECTED_HASH=@KSU_EXPECTED_HASH@ CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER=y CONFIG_KSU_NON_ANDROID=y CONFIG_KSU_SELINUX=n CONFIG_KSU_DEBUG=n make KDIR=${kernel_source_dir}"
+
+CLEAN="make clean"

@@ -1,0 +1,84 @@
+#!/bin/bash
+# load-kernelsu-mod — 用 modloader 加载 KernelSU LKM
+#
+# 为什么不能直接 insmod：
+#   kernelsu.ko 依赖 18+ 个非导出符号（kallsyms_lookup_name、set_fs_pwd、
+#   __x64_sys_unshare、tasklist_lock 等），直接 insmod 会报 Unknown symbol。
+#   modloader 在运行时从 kallsyms 解析这些符号并重定位，才能加载成功。
+#
+# 为什么要处理 .zst：
+#   DKMS 在 Fedora/openSUSE 上默认把模块压成 .ko.zst，而 modloader 只读 ELF。
+#   直接喂 .zst 会报 'Could not read ELF header of file'。必须先解压。
+set -uo pipefail
+
+MODNAME=kernelsu
+KO_RAW=""
+
+log() { printf '[kernelsu] %s\n' "$*"; }
+
+# 已加载则跳过
+if lsmod | awk '{print $1}' | grep -qx "$MODNAME"; then
+  log "already loaded"
+  exit 0
+fi
+
+# 定位模块文件（modinfo 会自己处理 .zst）
+KO_PATH=$(modinfo -n "$MODNAME" 2>/dev/null || true)
+if [ -z "$KO_PATH" ] || [ ! -f "$KO_PATH" ]; then
+  log "module $MODNAME not found — run 'dkms install kernelsu/<version>' first"
+  exit 1
+fi
+
+# modloader 必需
+MODLOADER=${MODLOADER:-/usr/local/bin/modloader}
+if [ ! -x "$MODLOADER" ]; then
+  log "modloader not found at $MODLOADER"
+  exit 1
+fi
+
+# kallsyms 需要可读，否则 modloader 解析不到符号
+sysctl -qw kernel.kptr_restrict=0 2>/dev/null || true
+
+# 解压（若为 zst）；用临时文件，避免污染 /lib/modules
+WORK=$(mktemp -d /tmp/kernelsu-load.XXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+
+case "$KO_PATH" in
+  *.zst)
+    log "decompressing $KO_PATH"
+    zstd -dc "$KO_PATH" > "$WORK/$MODNAME.ko" || { log 'zstd decompress failed'; exit 1; }
+    KO_RAW="$WORK/$MODNAME.ko"
+    ;;
+  *.xz)
+    log "decompressing $KO_PATH"
+    xz -dc "$KO_PATH" > "$WORK/$MODNAME.ko" || { log 'xz decompress failed'; exit 1; }
+    KO_RAW="$WORK/$MODNAME.ko"
+    ;;
+  *.gz)
+    gzip -dc "$KO_PATH" > "$WORK/$MODNAME.ko" || { log 'gzip decompress failed'; exit 1; }
+    KO_RAW="$WORK/$MODNAME.ko"
+    ;;
+  *)
+    KO_RAW="$KO_PATH"
+    ;;
+esac
+
+# 校验是 ELF
+if ! head -c4 "$KO_RAW" | od -An -tx1 | grep -q '7f 45 4c 46'; then
+  log "$KO_RAW is not an ELF file"
+  exit 1
+fi
+
+log "loading via modloader"
+if cat "$KO_RAW" | "$MODLOADER" - 2>&1 | sed 's/^/[modloader] /'; then
+  :
+fi
+
+sleep 0.3
+if lsmod | awk '{print $1}' | grep -qx "$MODNAME"; then
+  log "loaded successfully ($(lsmod | awk -v m="$MODNAME" '$1==m{print $2}') bytes)"
+  exit 0
+fi
+
+log 'load failed'
+exit 1
