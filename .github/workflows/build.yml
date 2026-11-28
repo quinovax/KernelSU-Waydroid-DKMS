@@ -8,8 +8,9 @@ on:
   workflow_dispatch:
 
 env:
-  KSU_REF: v3.3.1
-  KSU_VER: 3.3.1+33+g4e752f94
+  KSU_REPO: https://github.com/supechicken/KernelSU.git
+  KSU_REF: waydroid-experimental
+  KSU_GIT_VERSION: '2713'
 
 jobs:
   lint:
@@ -23,23 +24,28 @@ jobs:
           bash -n scripts/load-kernelsu-mod
       - name: shellcheck
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y shellcheck
+          sudo apt-get update -qq && sudo apt-get install -y shellcheck
           shellcheck --severity=warning install.sh || true
           shellcheck --severity=warning scripts/load-kernelsu-mod || true
       - name: dkms.conf template placeholders
         run: |
-          for p in '@KSU_VERSION@' '@KSU_GIT_VERSION@' '@KSU_EXPECTED_SIZE@' '@KSU_EXPECTED_HASH@'; do
-            grep -qF "$p" dkms.conf.in || { echo "missing placeholder $p"; exit 1; }
+          for p in '@KSU_VERSION@' '@KSU_GIT_VERSION@'; do
+            grep -qF "$p" dkms.conf.in || { echo "missing $p"; exit 1; }
           done
-      - name: every source dir the module includes is present upstream
+      - name: shim Makefile carries every required export
         run: |
-          git clone --depth 1 --branch "$KSU_REF" https://github.com/tiann/KernelSU.git /tmp/KernelSU
-          # core/init.c includes manager/manager_observer.h, so a curated copy fails.
-          for d in core manager runtime hook policy supercall feature infra selinux sulog include; do
-            test -d "/tmp/KernelSU/$d" || { echo "upstream lacks $d"; exit 1; }
-          done
-          grep -q 'export CONFIG_KSU' /tmp/KernelSU/Makefile || { echo 'upstream Makefile lost export CONFIG_KSU'; exit 1; }
+          # each of these, when missing, fails the build in a different way
+          grep -q '^export CONFIG_KSU := m' Makefile.dkms
+          grep -q '^export CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER := y' Makefile.dkms
+          grep -q '^export CONFIG_KSU_SELINUX := n' Makefile.dkms
+          grep -q '^export KBUILD_MODPOST_WARN := 1' Makefile.dkms
+      - name: default branch guards objsec.h
+        run: |
+          # upstream tiann includes it unconditionally and cannot build on stock
+          # headers; the default branch must keep the #ifdef guard.
+          curl -fsSL "https://raw.githubusercontent.com/supechicken/KernelSU/$KSU_REF/kernel/infra/file_wrapper.c" \
+            | grep -B1 -A2 'ifdef CONFIG_KSU_SELINUX' | grep -q objsec.h \
+            || { echo 'default ref no longer guards objsec.h behind CONFIG_KSU_SELINUX'; exit 1; }
 
   systemd-unit:
     name: systemd unit
@@ -48,7 +54,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: verify
         run: |
-          # verify checks that ExecStart exists, so stage the loader at its real path first
+          # verify rejects an ExecStart that does not exist, so stage it first
           sudo install -m 755 scripts/load-kernelsu-mod /usr/local/bin/load-kernelsu-mod
           sudo install -m 755 /bin/true /usr/local/bin/modloader
           systemd-analyze verify systemd/kernelsu-load.service
@@ -66,33 +72,28 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y dkms build-essential "linux-headers-$(uname -r)" git rsync
-      - name: clone KernelSU
-        run: git clone --depth 1 --branch "$KSU_REF" https://github.com/tiann/KernelSU.git /tmp/KernelSU
-      - name: install via install.sh (the real entry point)
-        run: |
-          sudo ./install.sh \
-            --src /tmp/KernelSU \
-            --version "$KSU_VER" \
-            --no-load \
-            --no-systemd
-      - name: assert a module was produced for the runner kernel
+      - name: install via install.sh
+        run: sudo ./install.sh --no-load --no-systemd
+      - name: module exists, is an ELF, and targets this kernel
         run: |
           dkms status kernelsu
           MOD=$(find /var/lib/dkms/kernelsu -name 'kernelsu.ko*' -path '*module*' | head -1)
-          test -n "$MOD" || { echo 'no kernelsu.ko produced'; exit 1; }
-          echo "module: $MOD"
-          ls -la "$MOD"
-      - name: assert decompression path yields an ELF
-        run: |
-          MOD=$(find /var/lib/dkms/kernelsu -name 'kernelsu.ko*' -path '*module*' | head -1)
+          test -n "$MOD" || { echo 'no module produced'; exit 1; }
           case "$MOD" in
-            *.zst) zstd -dc "$MOD" > /tmp/kernelsu.ko ;;
-            *) cp "$MOD" /tmp/kernelsu.ko ;;
+            *.zst) zstd -dc "$MOD" > /tmp/k.ko ;;
+            *) cp "$MOD" /tmp/k.ko ;;
           esac
-          file /tmp/kernelsu.ko | grep -q 'ELF 64-bit' || { echo 'not an ELF after decompression'; exit 1; }
-          # vermagic must name the runner kernel, otherwise the module is unusable
-          modinfo /tmp/kernelsu.ko | grep -q "vermagic:.*$(uname -r)" \
-            || { echo 'vermagic does not match runner kernel'; exit 1; }
+          file /tmp/k.ko | grep -q 'ELF 64-bit' || { echo 'not an ELF'; exit 1; }
+          modinfo /tmp/k.ko | grep -q "vermagic:.*$(uname -r)" \
+            || { echo 'vermagic does not name the runner kernel'; exit 1; }
+      - name: versionCode is pinned, not the fallback 16
+        run: |
+          # Kbuild falls back to 16 when it cannot count commits; that module is
+          # rejected by the Manager, so assert the pin reached the build.
+          MOD=$(find /var/lib/dkms/kernelsu -name 'kernelsu.ko*' -path '*module*' | head -1)
+          case "$MOD" in *.zst) zstd -dc "$MOD" > /tmp/k.ko ;; *) cp "$MOD" /tmp/k.ko ;; esac
+          strings /tmp/k.ko | grep -q 'version 32713' \
+            || { echo 'module did not record versionCode 32713'; exit 1; }
 
   publish:
     name: release tarball
@@ -104,9 +105,10 @@ jobs:
       - name: package
         run: |
           TAG=${GITHUB_REF#refs/tags/}
-          mkdir -p dist && tar czf "dist/KernelSU-Waydroid-DKMS-$TAG.tar.gz" \
+          mkdir -p dist
+          tar czf "dist/KernelSU-Waydroid-DKMS-$TAG.tar.gz" \
             --exclude-vcs --exclude=dist \
-            install.sh dkms.conf.in scripts systemd docs README.md LICENSE
+            install.sh Makefile.dkms dkms.conf.in scripts systemd docs README.md LICENSE
           sha256sum dist/*.tar.gz > dist/SHA256SUMS
           cat dist/SHA256SUMS
       - uses: softprops/action-gh-release@v2

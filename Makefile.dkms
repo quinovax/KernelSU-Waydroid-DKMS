@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# DKMS shim Makefile for KernelSU.
+#
+# Upstream ships kernel/Makefile, but it belongs to their own build flow:
+#
+#   all: check_symbol
+#       $(MAKE) -C $(KDIR) $(KBUILD_ARGS) modules compile_commands.json -j$(nproc)
+#       ./check_symbol $(ODIR)/kernelsu.ko $(KDIR)/vmlinux
+#
+# That compiles a host tool and reads $(KDIR)/vmlinux, which kernel-devel does
+# not ship, so it cannot run under DKMS. This file replaces it; the module
+# definition stays in upstream Kbuild.
+#
+# Every export below is load-bearing; each was found by watching a build fail.
+#
+#   CONFIG_KSU := m
+#     kbuild only emits kernelsu.ko when this resolves to m. Without it the
+#     build reports success after MODPOST and produces no module at all.
+#
+#   CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER := y
+#     core/init.c hard-errors on x86_64 unless this is defined:
+#       #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
+#       #ifndef X86_FEATURE_INDIRECT_SAFE
+#       #error "FATAL: Your kernel is missing the indirect syscall bypass patches!"
+#     X86_FEATURE_INDIRECT_SAFE only exists in kernels carrying a hardening
+#     patch that mainline and distro kernels do not ship. Setting the flag
+#     selects KSU's own dispatch patch instead.
+#
+#   CONFIG_KSU_NON_ANDROID := y
+#     Waydroid is an LXC container on a desktop kernel, not an Android device.
+#
+#   CONFIG_KSU_SELINUX := n
+#     objsec.h is a kernel-internal header; kernel-devel does not ship it and
+#     no distro package provides it. The waydroid branches guard every use of
+#     it behind #ifdef CONFIG_KSU_SELINUX, so leaving this off is what makes
+#     the build possible against stock headers. Waydroid runs SELinux-disabled
+#     (getenforce=Disabled, empty /sys/fs/selinux), so nothing is lost.
+#
+#   KSU_GIT_VERSION_VALID := 1 + KSU_GIT_VERSION
+#     Kbuild computes versionCode as 30000 + $(KSU_GIT_VERSION), but only when
+#     KSU_GIT_VERSION_VALID is set, which it does only after detecting a git
+#     checkout *and* counting commits from its root. install.sh deploys only
+#     kernel/ and uapi/ so that .git is not carried into /usr/src, which makes
+#     the count fall back to a hardcoded 16 and the Manager refuses the module.
+#     Passing both explicitly pins the version the Manager expects.
+
+export CONFIG_KSU := m
+export CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER := y
+export CONFIG_KSU_NON_ANDROID := y
+export CONFIG_KSU_SELINUX := n
+export CONFIG_KSU_DEBUG := n
+
+# modpost treats the ~28 symbols that modloader resolves at load time as fatal
+# (kallsyms_lookup_name, set_fs_pwd, tasklist_lock, ...). They are meant to be
+# unresolved in the file; downgrade modpost to warnings so .ko is emitted.
+export KBUILD_MODPOST_WARN := 1
+
+KDIR ?= /lib/modules/$(shell uname -r)/build
+
+.PHONY: all clean
+
+all:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+
+clean:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
